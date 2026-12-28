@@ -47,12 +47,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Refuse forbidden accounts and empty job ids
+        env:
+          LANE: ${{ github.event.inputs.lane }}
+          JOB: ${{ github.event.inputs.job_id }}
+          SHOT: ${{ github.event.inputs.shot_index }}
+          PAYLOAD: ${{ github.event.inputs.payload_json }}
         run: |
           set -euo pipefail
-          LANE="${{ github.event.inputs.lane }}"
-          JOB="${{ github.event.inputs.job_id }}"
-          SHOT="${{ github.event.inputs.shot_index }}"
-          PAYLOAD="${{ github.event.inputs.payload_json }}"
           echo "lane=$LANE job_id=$JOB shot_index=${SHOT:-none}"
           case "$LANE" in
             A|B|C) ;;
@@ -70,6 +71,18 @@ jobs:
                 exit 1
                 ;;
             esac
+          done
+
+      - name: Payload parsing self-test (empty + quoted JSON)
+        run: |
+          set -euo pipefail
+          for P in '' '{"channel":"ezzay"}'; do
+            PAYLOAD="$P"
+            if [ -z "$PAYLOAD" ]; then PAYLOAD='{}'; fi
+            printf '%s' "$PAYLOAD" > /tmp/selftest.json
+            OUT=$(jq -r '.channel // "ezzay"' /tmp/selftest.json)
+            echo "payload=[$P] -> channel=$OUT"
+            [ "$OUT" = "ezzay" ] || { echo "::error::payload parsing failed for [$P]"; exit 1; }
           done
 
   run:
@@ -156,7 +169,10 @@ jobs:
             A) node factory/cloud-worker/lane_a_flow.mjs ;;
             B) mkdir -p "$MUSE_DOWNLOADS_DIR"; node factory/cloud-worker/lane_b_muse.mjs ;;
             C)
-              CHANNEL=$(printf '%s' "${PAYLOAD_JSON:-{}}" | jq -r '.channel // "ezzay"')
+              PAYLOAD="${PAYLOAD_JSON:-}"
+              if [ -z "$PAYLOAD" ]; then PAYLOAD='{}'; fi
+              printf '%s' "$PAYLOAD" > /tmp/lane-payload.json
+              CHANNEL=$(jq -r '.channel // "ezzay"' /tmp/lane-payload.json)
               echo "lane C channel=$CHANNEL job=$JOB_ID"
               python3 factory/cloud-worker/lane_c_explainer.py \
                 --channel "$CHANNEL" \
