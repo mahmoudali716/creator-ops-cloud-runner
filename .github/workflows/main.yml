@@ -199,8 +199,9 @@ jobs:
             exit 1
           fi
           ls -l "$OUT"
+          URL="${CREATOR_OPS_API_BASE%/}/proxy/api/media/ingest?job_id=${JOB_ID}&shot_index=${SHOT_INDEX:-0}&source=lane_c"
           CODE=$(curl -sS -o /tmp/ingest.json -w '%{http_code}' \
-            -X POST "${CREATOR_OPS_API_BASE%/}/proxy/api/media/ingest" \
+            -X POST "$URL" \
             -H "Authorization: Bearer $TOKEN" \
             -H "Content-Type: video/mp4" \
             -H "X-Job-Id: $JOB_ID" \
