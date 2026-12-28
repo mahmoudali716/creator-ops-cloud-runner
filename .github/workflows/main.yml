@@ -149,15 +149,6 @@ jobs:
             echo "LANE_C_AUDIO=out/test-audio.m4a" >> "$GITHUB_ENV"
           fi
 
-      - name: TEMP token length check
-        env:
-          OPS_AGENT_TOKEN_LOCAL: ${{ secrets.OPS_AGENT_TOKEN_LOCAL }}
-        run: |
-          set -euo pipefail
-          RAW="${OPS_AGENT_TOKEN_LOCAL:-}"
-          TRIMMED=$(printf '%s' "$RAW" | tr -d '\n\r \t')
-          echo "raw_len=${#RAW} trimmed_len=${#TRIMMED}"
-
       - name: Run lane
         env:
           CREATOR_OPS_API_BASE: ${{ secrets.CREATOR_OPS_API_BASE }}
