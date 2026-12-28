@@ -1,0 +1,199 @@
+name: creator-ops-cloud-runner
+
+# Cloud runner for Creator Operations OS (Plan B).
+# Trigger: Cloudflare cron-worker.js via workflow_dispatch, or a manual run.
+# Contract: lane (A|B|C), job_id (required), shot_index, payload_json (optional).
+#   Lane A = cloud-worker/lane_a_flow.mjs     (gflow-cli, Chrome/Xvfb fallback)
+#   Lane B = cloud-worker/lane_b_muse.mjs     (Muse US-IP hub)
+#   Lane C = cloud-worker/lane_c_explainer.py (zero browser, zero video credits)
+# Factory code stays in the private repo: this workflow checks it out read-only at run time.
+# No secrets and no cookies in this repo: every credential comes from GitHub Actions Secrets.
+# No cron here on purpose. Nothing runs until something dispatches it.
+
+on:
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: "A = lane_a_flow.mjs | B = lane_b_muse.mjs | C = lane_c_explainer.py"
+        required: true
+        default: "C"
+        type: choice
+        options:
+          - A
+          - B
+          - C
+      job_id:
+        description: "Factory job id (required)"
+        required: true
+      shot_index:
+        description: "Shot index (optional)"
+        required: false
+        default: ""
+      payload_json:
+        description: "Extra JSON payload (optional, never secrets). Lane C reads .channel from it."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: creator-ops-${{ github.event.inputs.lane }}-${{ github.event.inputs.job_id }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    name: Safety gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse forbidden accounts and empty job ids
+        run: |
+          set -euo pipefail
+          LANE="${{ github.event.inputs.lane }}"
+          JOB="${{ github.event.inputs.job_id }}"
+          SHOT="${{ github.event.inputs.shot_index }}"
+          PAYLOAD="${{ github.event.inputs.payload_json }}"
+          echo "lane=$LANE job_id=$JOB shot_index=${SHOT:-none}"
+          case "$LANE" in
+            A|B|C) ;;
+            *) echo "::error::unknown lane: $LANE"; exit 1 ;;
+          esac
+          if [ -z "$JOB" ]; then
+            echo "::error::job_id is required"
+            exit 1
+          fi
+          LOW=$(printf '%s' "$LANE|$JOB|$SHOT|$PAYLOAD" | tr '[:upper:]' '[:lower:]')
+          for BAD in 7oda2995 config-h; do
+            case "$LOW" in
+              *"$BAD"*)
+                echo "::error::refused: an input names a forbidden account ($BAD)"
+                exit 1
+                ;;
+            esac
+          done
+
+  run:
+    name: Lane ${{ github.event.inputs.lane }}
+    needs: guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout runner
+        uses: actions/checkout@v4
+
+      - name: Checkout factory (private, read-only, cloud-worker only)
+        uses: actions/checkout@v4
+        with:
+          repository: mahmoudali716/creator-ops-v5
+          token: ${{ secrets.FACTORY_REPO_TOKEN }}
+          path: factory
+          sparse-checkout: |
+            cloud-worker
+          sparse-checkout-cone-mode: false
+
+      - name: Preflight - is the lane worker here?
+        run: |
+          set -euo pipefail
+          LANE="${{ github.event.inputs.lane }}"
+          case "$LANE" in
+            A) FILE="factory/cloud-worker/lane_a_flow.mjs" ;;
+            B) FILE="factory/cloud-worker/lane_b_muse.mjs" ;;
+            C) FILE="factory/cloud-worker/lane_c_explainer.py" ;;
+          esac
+          if [ ! -f "$FILE" ]; then
+            echo "::error::WAITING for cloud-worker/ on main: $FILE is not there. Nothing ran."
+            exit 1
+          fi
+          echo "found $FILE"
+
+      - name: Set up Node 20
+        if: ${{ github.event.inputs.lane != 'C' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install ffmpeg (all lanes) and Chrome/Xvfb (A and B only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg jq
+          if [ "${{ github.event.inputs.lane }}" != "C" ]; then
+            sudo apt-get install -y -qq xvfb chromium-browser || sudo apt-get install -y -qq xvfb chromium
+          fi
+
+      - name: Prepare Lane C inputs
+        if: ${{ github.event.inputs.lane == 'C' }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          if [ -n "${LANE_C_IMAGE:-}" ] && [ -n "${LANE_C_AUDIO:-}" ]; then
+            echo "using factory-provided image and audio"
+          else
+            echo "::notice::no image/audio provided - generating a test frame and a silent track so the pipeline can be proven end to end"
+            ffmpeg -y -v error -f lavfi -i color=c=navy:s=1080x1920 -frames:v 1 out/test-frame.png
+            ffmpeg -y -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 30 out/test-audio.m4a
+            echo "LANE_C_IMAGE=out/test-frame.png" >> "$GITHUB_ENV"
+            echo "LANE_C_AUDIO=out/test-audio.m4a" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run lane
+        env:
+          CREATOR_OPS_API_BASE: ${{ secrets.CREATOR_OPS_API_BASE }}
+          OPS_AGENT_TOKEN_LOCAL: ${{ secrets.OPS_AGENT_TOKEN_LOCAL }}
+          SESSION_KV_ENDPOINT: ${{ secrets.SESSION_KV_ENDPOINT }}
+          SESSION_KV_TOKEN: ${{ secrets.SESSION_KV_TOKEN }}
+          FLOW_ACCOUNT: ${{ secrets.FLOW_ACCOUNT }}
+          US_PROXY_URL: ${{ secrets.US_PROXY_URL }}
+          MUSE_DOWNLOADS_DIR: ${{ github.workspace }}/downloads/muse
+          SHARED_NANO_BANANA_DIR: ${{ github.workspace }}/factory/shared-nano-banana
+          LANE: ${{ github.event.inputs.lane }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          SHOT_INDEX: ${{ github.event.inputs.shot_index }}
+          PAYLOAD_JSON: ${{ github.event.inputs.payload_json }}
+        run: |
+          set -euo pipefail
+          case "$LANE" in
+            A) node factory/cloud-worker/lane_a_flow.mjs ;;
+            B) mkdir -p "$MUSE_DOWNLOADS_DIR"; node factory/cloud-worker/lane_b_muse.mjs ;;
+            C)
+              CHANNEL=$(printf '%s' "${PAYLOAD_JSON:-{}}" | jq -r '.channel // "ezzay"')
+              echo "lane C channel=$CHANNEL job=$JOB_ID"
+              python3 factory/cloud-worker/lane_c_explainer.py \
+                --channel "$CHANNEL" \
+                --image "$LANE_C_IMAGE" \
+                --audio "$LANE_C_AUDIO" \
+                --out "out/lane-c-$JOB_ID.mp4" \
+                --duration 30
+              ;;
+          esac
+
+      - name: Upload result to /proxy/api/media/ingest
+        if: ${{ github.event.inputs.lane == 'C' }}
+        env:
+          CREATOR_OPS_API_BASE: ${{ secrets.CREATOR_OPS_API_BASE }}
+          OPS_AGENT_TOKEN_LOCAL: ${{ secrets.OPS_AGENT_TOKEN_LOCAL }}
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          SHOT_INDEX: ${{ github.event.inputs.shot_index }}
+        run: |
+          set -euo pipefail
+          OUT="out/lane-c-$JOB_ID.mp4"
+          if [ ! -f "$OUT" ]; then
+            echo "::error::lane C produced no file at $OUT"
+            exit 1
+          fi
+          ls -l "$OUT"
+          CODE=$(curl -sS -o /tmp/ingest.json -w '%{http_code}' \
+            -X POST "${CREATOR_OPS_API_BASE%/}/proxy/api/media/ingest" \
+            -H "Authorization: Bearer $OPS_AGENT_TOKEN_LOCAL" \
+            -H "Content-Type: video/mp4" \
+            -H "X-Job-Id: $JOB_ID" \
+            -H "X-Shot-Index: ${SHOT_INDEX:-0}" \
+            -H "X-Source: lane_c" \
+            -H "X-Account-Local: " \
+            --data-binary "@$OUT")
+          echo "ingest http=$CODE"
+          cat /tmp/ingest.json || true
+          case "$CODE" in
+            2*) echo "::notice::ingest accepted the file (http $CODE)" ;;
+            *) echo "::error::ingest rejected the file (http $CODE)"; exit 1 ;;
+          esac
