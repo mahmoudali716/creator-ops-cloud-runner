@@ -125,11 +125,16 @@ jobs:
         with:
           node-version: "20"
 
-      - name: Install ffmpeg (all lanes) and Chrome/Xvfb (A and B only)
+      - name: Install jq
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg jq
+          sudo apt-get install -y jq
+
+      - name: Install ffmpeg (all lanes) and Chrome/Xvfb (A and B only)
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq ffmpeg
           if [ "${{ github.event.inputs.lane }}" != "C" ]; then
             sudo apt-get install -y -qq xvfb chromium-browser || sudo apt-get install -y -qq xvfb chromium
           fi
@@ -211,7 +216,18 @@ jobs:
             --data-binary "@$OUT")
           echo "ingest http=$CODE"
           cat /tmp/ingest.json || true
+          echo ""
           case "$CODE" in
-            2*) echo "::notice::ingest accepted the file (http $CODE)" ;;
+            2*) ;;
             *) echo "::error::ingest rejected the file (http $CODE)"; exit 1 ;;
           esac
+          if ! jq -e '
+            .ok == true
+            and .shot_linked == true
+            and ((.shot.flow_status // "") | tostring | length > 0)
+            and ((.shot.ingested_url // "") | tostring | length > 0)
+          ' /tmp/ingest.json >/dev/null; then
+            echo "::error::ingest response failed strict shot_linked verification (http $CODE): $(cat /tmp/ingest.json 2>/dev/null || echo empty)"
+            exit 1
+          fi
+          echo "::notice::ingest verified ok=true shot_linked=true (http $CODE)"
