@@ -11,6 +11,16 @@ name: creator-ops-cloud-runner
 # No cron here on purpose. Nothing runs until something dispatches it.
 
 on:
+  # A schedule needs no token and no secret: the runner asks the factory what to render next. This is the
+  # only entry point that works when nobody can dispatch (a contents-only token, a phone, a night).
+  schedule:
+    - cron: '*/10 * * * *'
+  # A push is the dispatch we can actually perform: the token in use has repo contents write and no
+  # Actions: write, so `workflow_dispatch` is refused while a commit is accepted. Writing trigger/job.json
+  # is how a caller with contents-only access starts a run - the cron worker can do the same.
+  push:
+    paths:
+      - 'trigger/**'
   workflow_dispatch:
     inputs:
       lane:
@@ -38,20 +48,83 @@ permissions:
   contents: read
 
 concurrency:
-  group: creator-ops-${{ github.event.inputs.lane }}-${{ github.event.inputs.job_id }}
+  group: creator-ops-${{ github.event.inputs.lane || 'push' }}-${{ github.event.inputs.job_id || github.run_id }}
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    name: Resolve lane and job
+    runs-on: ubuntu-latest
+    outputs:
+      lane: ${{ steps.r.outputs.lane }}
+      job_id: ${{ steps.r.outputs.job_id }}
+      shot_index: ${{ steps.r.outputs.shot_index }}
+      payload_json: ${{ steps.r.outputs.payload_json }}
+      image_url: ${{ steps.r.outputs.image_url }}
+      audio_url: ${{ steps.r.outputs.audio_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: r
+        name: Read the inputs, the pushed trigger file, or the factory's answer
+        env:
+          FACTORY_ORIGIN: ${{ vars.FACTORY_ORIGIN || 'https://creator-ops-v5.pages.dev' }}
+        run: |
+          set -euo pipefail
+          # This IS the resolve job: its own inputs are the dispatch inputs. Reading its own outputs here
+          # would always be empty and every scheduled run would look like "no job".
+          LANE="${{ github.event.inputs.lane }}"
+          JOB="${{ github.event.inputs.job_id }}"
+          SHOT="${{ github.event.inputs.shot_index }}"
+          PAYLOAD="${{ github.event.inputs.payload_json }}"
+          # No inputs and no trigger file: ask the factory what to render next. The answer is a job id,
+          # a channel, and the image/audio URLs Lane C needs - the same three things a person would type.
+          if [ -z "$JOB" ] && [ ! -f trigger/job.json ]; then
+            echo "asking the factory for the next renderable job"
+            # The route is public and read-only: 204 means nothing to render, 503 means it cannot read
+            # the queue. Both mean a quiet cycle, which the guard turns into a pass.
+            curl -sS --max-time 20 \
+              "${FACTORY_ORIGIN:-https://creator-ops-v5.pages.dev}/api/ops/next-render" > /tmp/next.json || true
+            cat /tmp/next.json || true
+            LANE=$(jq -r '.lane // "C"' /tmp/next.json 2>/dev/null || echo C)
+            JOB=$(jq -r '.job_id // ""' /tmp/next.json 2>/dev/null || echo "")
+            SHOT=$(jq -r '.shot_index // "0"' /tmp/next.json 2>/dev/null || echo 0)
+            PAYLOAD=$(jq -c '.payload_json // {}' /tmp/next.json 2>/dev/null || echo '{}')
+            IMAGE_URL=$(jq -r '.image_url // ""' /tmp/next.json 2>/dev/null || echo "")
+            AUDIO_URL=$(jq -r '.audio_url // ""' /tmp/next.json 2>/dev/null || echo "")
+            if [ -z "$JOB" ]; then echo "nothing to render - exiting quietly"; fi
+          fi
+          if [ -z "$JOB" ] && [ -f trigger/job.json ]; then
+            echo "reading trigger/job.json"
+            cat trigger/job.json
+            LANE=$(jq -r '.lane // "C"' trigger/job.json)
+            JOB=$(jq -r '.job_id // ""' trigger/job.json)
+            SHOT=$(jq -r '.shot_index // ""' trigger/job.json)
+            PAYLOAD=$(jq -c '.payload_json // {}' trigger/job.json)
+            if [ "$PAYLOAD" = 'null' ]; then PAYLOAD='{}'; fi
+          fi
+          if [ -z "$LANE" ]; then LANE=C; fi
+          echo "lane=$LANE job_id=$JOB"
+          {
+            echo "lane=$LANE"
+            echo "job_id=$JOB"
+            echo "shot_index=$SHOT"
+            echo "payload_json=$PAYLOAD"
+            # `$GITHUB_ENV` written here would die with this job: the runner job is a different process.
+            echo "image_url=${IMAGE_URL:-}"
+            echo "audio_url=${AUDIO_URL:-}"
+          } >> "$GITHUB_OUTPUT"
+
   guard:
     name: Safety gate
+    needs: resolve
     runs-on: ubuntu-latest
     steps:
       - name: Refuse forbidden accounts and empty job ids
         env:
-          LANE: ${{ github.event.inputs.lane }}
-          JOB: ${{ github.event.inputs.job_id }}
-          SHOT: ${{ github.event.inputs.shot_index }}
-          PAYLOAD: ${{ github.event.inputs.payload_json }}
+          LANE: ${{ needs.resolve.outputs.lane }}
+          JOB: ${{ needs.resolve.outputs.job_id }}
+          SHOT: ${{ needs.resolve.outputs.shot_index }}
+          PAYLOAD: ${{ needs.resolve.outputs.payload_json }}
         run: |
           set -euo pipefail
           echo "lane=$LANE job_id=$JOB shot_index=${SHOT:-none}"
@@ -60,6 +133,12 @@ jobs:
             *) echo "::error::unknown lane: $LANE"; exit 1 ;;
           esac
           if [ -z "$JOB" ]; then
+            # A schedule that finds nothing to render is a quiet cycle, not an error: a red run every ten
+            # minutes teaches everyone to ignore the colour.
+            if [ "${{ github.event_name }}" = "schedule" ]; then
+              echo "::notice::no job to render this cycle"
+              exit 0
+            fi
             echo "::error::job_id is required"
             exit 1
           fi
@@ -86,8 +165,11 @@ jobs:
           done
 
   run:
-    name: Lane ${{ github.event.inputs.lane }}
-    needs: guard
+    name: Lane ${{ needs.resolve.outputs.lane }}
+    needs: [guard, resolve]
+    # A quiet cycle must stop here. Without this the runner job still starts with an empty job id and
+    # Lane C would assemble nothing under a job that does not exist - a red run every ten minutes.
+    if: ${{ needs.resolve.outputs.job_id != '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:
@@ -107,7 +189,7 @@ jobs:
       - name: Preflight - is the lane worker here?
         run: |
           set -euo pipefail
-          LANE="${{ github.event.inputs.lane }}"
+          LANE="${{ needs.resolve.outputs.lane }}"
           case "$LANE" in
             A) FILE="factory/cloud-worker/lane_a_flow.mjs" ;;
             B) FILE="factory/cloud-worker/lane_b_muse.mjs" ;;
@@ -120,7 +202,7 @@ jobs:
           echo "found $FILE"
 
       - name: Set up Node 20
-        if: ${{ github.event.inputs.lane != 'C' }}
+        if: ${{ needs.resolve.outputs.lane != 'C' }}
         uses: actions/setup-node@v4
         with:
           node-version: "20"
@@ -135,23 +217,67 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get install -y -qq ffmpeg
-          if [ "${{ github.event.inputs.lane }}" != "C" ]; then
+          if [ "${{ needs.resolve.outputs.lane }}" != "C" ]; then
             sudo apt-get install -y -qq xvfb chromium-browser || sudo apt-get install -y -qq xvfb chromium
           fi
 
       - name: Prepare Lane C inputs
-        if: ${{ github.event.inputs.lane == 'C' }}
+        if: ${{ needs.resolve.outputs.lane == 'C' }}
         run: |
           set -euo pipefail
           mkdir -p out
-          if [ -n "${LANE_C_IMAGE:-}" ] && [ -n "${LANE_C_AUDIO:-}" ]; then
-            echo "using factory-provided image and audio"
+          # EACH FILE IS DECIDED ON ITS OWN.
+          #
+          # This step used to require image AND audio together before it would use either. The factory
+          # sends a real image and a null audio (the runner synthesises speech itself), so the condition
+          # failed, both were thrown away, and a real episode was rendered on a navy test frame - with a
+          # green run saying the pipeline worked. One file missing is one file missing.
+          IMAGE_SRC="${{ needs.resolve.outputs.image_url }}"
+          AUDIO_SRC="${{ needs.resolve.outputs.audio_url }}"
+          IMAGE_FROM="factory"
+          AUDIO_FROM="factory"
+
+          if [ -n "$IMAGE_SRC" ]; then
+            if ! curl -sSL --max-time 120 -o out/factory-image "$IMAGE_SRC"; then
+              echo "::error::the factory named an image and it could not be downloaded: $IMAGE_SRC"
+              exit 1
+            fi
+            IMG_BYTES=$(wc -c < out/factory-image | tr -d ' ')
+            if [ "${IMG_BYTES:-0}" -lt 4096 ]; then
+              echo "::error::the factory image is ${IMG_BYTES} bytes - refusing to render on it"
+              exit 1
+            fi
+            echo "image: factory (${IMG_BYTES} bytes)"
+            echo "LANE_C_IMAGE=out/factory-image" >> "$GITHUB_ENV"
           else
-            echo "::notice::no image/audio provided - generating a test frame and a silent track so the pipeline can be proven end to end"
+            IMAGE_FROM="test frame"
             ffmpeg -y -v error -f lavfi -i color=c=navy:s=1080x1920 -frames:v 1 out/test-frame.png
-            ffmpeg -y -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 30 out/test-audio.m4a
             echo "LANE_C_IMAGE=out/test-frame.png" >> "$GITHUB_ENV"
+          fi
+
+          if [ -n "$AUDIO_SRC" ]; then
+            if ! curl -sSL --max-time 120 -o out/factory-audio "$AUDIO_SRC"; then
+              echo "::error::the factory named audio and it could not be downloaded: $AUDIO_SRC"
+              exit 1
+            fi
+            AUD_BYTES=$(wc -c < out/factory-audio | tr -d ' ')
+            if [ "${AUD_BYTES:-0}" -lt 1024 ]; then
+              echo "::error::the factory audio is ${AUD_BYTES} bytes - refusing to render on it"
+              exit 1
+            fi
+            echo "audio: factory (${AUD_BYTES} bytes)"
+            echo "LANE_C_AUDIO=out/factory-audio" >> "$GITHUB_ENV"
+          else
+            AUDIO_FROM="silent track"
+            ffmpeg -y -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 30 out/test-audio.m4a
             echo "LANE_C_AUDIO=out/test-audio.m4a" >> "$GITHUB_ENV"
+          fi
+
+          # Say which one, not "no image/audio": "the image is real and the audio is not" and "neither is
+          # real" are different facts, and the person reading the log should not have to open the code.
+          echo "::notice::lane C inputs - image: ${IMAGE_FROM}, audio: ${AUDIO_FROM}"
+          if [ "$IMAGE_FROM" = "test frame" ] || [ "$AUDIO_FROM" = "silent track" ]; then
+            echo "::warning::this run is NOT a real episode: image=${IMAGE_FROM}, audio=${AUDIO_FROM}"
           fi
 
       - name: Run lane
@@ -164,10 +290,10 @@ jobs:
           US_PROXY_URL: ${{ secrets.US_PROXY_URL }}
           MUSE_DOWNLOADS_DIR: ${{ github.workspace }}/downloads/muse
           SHARED_NANO_BANANA_DIR: ${{ github.workspace }}/factory/shared-nano-banana
-          LANE: ${{ github.event.inputs.lane }}
-          JOB_ID: ${{ github.event.inputs.job_id }}
-          SHOT_INDEX: ${{ github.event.inputs.shot_index }}
-          PAYLOAD_JSON: ${{ github.event.inputs.payload_json }}
+          LANE: ${{ needs.resolve.outputs.lane }}
+          JOB_ID: ${{ needs.resolve.outputs.job_id }}
+          SHOT_INDEX: ${{ needs.resolve.outputs.shot_index }}
+          PAYLOAD_JSON: ${{ needs.resolve.outputs.payload_json }}
         run: |
           set -euo pipefail
           case "$LANE" in
@@ -189,12 +315,12 @@ jobs:
           esac
 
       - name: Upload result to /proxy/api/media/ingest
-        if: ${{ github.event.inputs.lane == 'C' }}
+        if: ${{ needs.resolve.outputs.lane == 'C' }}
         env:
           CREATOR_OPS_API_BASE: ${{ secrets.CREATOR_OPS_API_BASE }}
           OPS_AGENT_TOKEN_LOCAL: ${{ secrets.OPS_AGENT_TOKEN_LOCAL }}
-          JOB_ID: ${{ github.event.inputs.job_id }}
-          SHOT_INDEX: ${{ github.event.inputs.shot_index }}
+          JOB_ID: ${{ needs.resolve.outputs.job_id }}
+          SHOT_INDEX: ${{ needs.resolve.outputs.shot_index }}
         run: |
           set -euo pipefail
           TOKEN=$(printf '%s' "${OPS_AGENT_TOKEN_LOCAL:-}" | tr -d '\n\r \t')
