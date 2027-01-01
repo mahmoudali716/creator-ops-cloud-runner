@@ -68,14 +68,18 @@ jobs:
         name: Read the inputs, the pushed trigger file, or the factory's answer
         env:
           FACTORY_ORIGIN: ${{ vars.FACTORY_ORIGIN || 'https://creator-ops-v5.pages.dev' }}
+          IN_LANE: ${{ github.event.inputs.lane }}
+          IN_JOB: ${{ github.event.inputs.job_id }}
+          IN_SHOT: ${{ github.event.inputs.shot_index }}
+          IN_PAYLOAD: ${{ github.event.inputs.payload_json }}
         run: |
           set -euo pipefail
           # This IS the resolve job: its own inputs are the dispatch inputs. Reading its own outputs here
           # would always be empty and every scheduled run would look like "no job".
-          LANE="${{ github.event.inputs.lane }}"
-          JOB="${{ github.event.inputs.job_id }}"
-          SHOT="${{ github.event.inputs.shot_index }}"
-          PAYLOAD="${{ github.event.inputs.payload_json }}"
+          LANE="${IN_LANE:-}"
+          JOB="${IN_JOB:-}"
+          SHOT="${IN_SHOT:-}"
+          PAYLOAD="${IN_PAYLOAD:-}"
           # No inputs and no trigger file: ask the factory what to render next. The answer is a job id,
           # a channel, and the image/audio URLs Lane C needs - the same three things a person would type.
           if [ -z "$JOB" ] && [ ! -f trigger/job.json ]; then
