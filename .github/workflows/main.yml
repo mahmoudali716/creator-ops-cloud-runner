@@ -284,6 +284,33 @@ jobs:
             echo "::warning::this run is NOT a real episode: image=${IMAGE_FROM}, audio=${AUDIO_FROM}"
           fi
 
+      - name: Refuse a blank or placeholder frame (lane C only)
+        if: ${{ needs.resolve.outputs.lane == 'C' }}
+        run: |
+          set -euo pipefail
+          # The factory image is the only thing that makes this a real episode. If it is missing, or it is a
+          # solid/test frame, stop HERE - before rendering and before any ingest. A placeholder uploaded as
+          # "shot done" is worse than no run at all: the factory then believes the shot exists.
+          SRC="${{ needs.resolve.outputs.image_url }}"
+          if [ -z "$SRC" ]; then
+            echo "::error::no image_url from the factory - refusing to render or ingest a placeholder"
+            exit 1
+          fi
+          if [ ! -s out/factory-image ]; then
+            echo "::error::out/factory-image is missing or empty - refusing to render or ingest"
+            exit 1
+          fi
+          # Downscale the frame to 64x64 RGB and count distinct colours. A real frame carries hundreds;
+          # a navy test frame carries 1-2. Anything at or below 2 is a placeholder, not an image.
+          STATS=$(ffmpeg -v error -y -i out/factory-image -frames:v 1 -vf scale=64:64 -pix_fmt rgb24 -f rawvideo - | python3 -c "import sys,collections;d=sys.stdin.buffer.read();c=collections.Counter(d[i:i+3] for i in range(0,len(d),3));n=sum(c.values()) or 1;print(len(c), round(100.0*max(c.values())/n,2))")
+          COLOURS=${STATS%% *}
+          DOMINANT=${STATS##* }
+          echo "distinct colours in the factory image: $COLOURS (dominant colour covers ${DOMINANT}%)"
+          if [ "${COLOURS:-0}" -le 2 ] || [ "$(python3 -c "print(1 if ${DOMINANT:-100} >= 99.9 else 0)")" = "1" ]; then
+            echo "::error::the factory image is a solid/placeholder frame ($COLOURS colours, dominant ${DOMINANT}%) - refusing to render or ingest"
+            exit 1
+          fi
+
       - name: Run lane
         env:
           CREATOR_OPS_API_BASE: ${{ secrets.CREATOR_OPS_API_BASE }}
